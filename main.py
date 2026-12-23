@@ -6,8 +6,10 @@ from typing import List, Dict, Any
 from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import Response, HTMLResponse
 from pydantic import BaseModel
+from twilio.jwt.access_token import AccessToken
+from twilio.jwt.access_token.grants import VoiceGrant
 from twilio.rest import Client
 from twilio.twiml.voice_response import VoiceResponse
 
@@ -27,6 +29,9 @@ TWILIO_SID = os.getenv("TWILIO_ACCOUNT_SID", "")
 TWILIO_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "")
 TWILIO_WA_FROM = os.getenv("TWILIO_WHATSAPP_NUMBER", "whatsapp:+14155238886")
 TWILIO_VOICE_FROM = os.getenv("TWILIO_VOICE_NUMBER", "")
+TWILIO_API_KEY = os.getenv("TWILIO_API_KEY", "")
+TWILIO_API_SECRET = os.getenv("TWILIO_API_SECRET", "")
+TWILIO_TWIML_APP_SID = os.getenv("TWILIO_TWIML_APP_SID", "")
 
 twilio_client = Client(TWILIO_SID, TWILIO_TOKEN) if (TWILIO_SID and TWILIO_TOKEN) else None
 
@@ -78,6 +83,7 @@ async def health_check():
     return {
         "status": "running",
         "twilio_configured": twilio_client is not None,
+        "webrtc_configured": bool(TWILIO_API_KEY and TWILIO_API_SECRET and TWILIO_TWIML_APP_SID),
         "stats": compute_today_stats(),
     }
 
@@ -250,3 +256,90 @@ async def twilio_voice_webhook(request: Request):
     vr.say("Please hold while we connect you to an agent.")
     vr.pause(length=15)
     return Response(content=str(vr), media_type="application/xml")
+
+
+# ---------- Live Two-Way WebRTC Voice (Laptop Mic) ----------
+@app.get("/api/token")
+async def get_voice_token():
+    if not (TWILIO_SID and TWILIO_API_KEY and TWILIO_API_SECRET and TWILIO_TWIML_APP_SID):
+        raise HTTPException(
+            status_code=500,
+            detail="Missing TWILIO_API_KEY, TWILIO_API_SECRET, or TWILIO_TWIML_APP_SID",
+        )
+
+    token = AccessToken(TWILIO_SID, TWILIO_API_KEY, TWILIO_API_SECRET, identity="agent_1")
+    token.add_grant(VoiceGrant(outgoing_application_sid=TWILIO_TWIML_APP_SID, incoming_allow=True))
+    return {"token": token.to_jwt()}
+
+
+@app.post("/webhook/voice-outbound")
+async def voice_outbound(request: Request):
+    form = await request.form()
+    to_number = str(form.get("To", "")).strip()
+    vr = VoiceResponse()
+    if to_number:
+        dial = vr.dial(caller_id=TWILIO_VOICE_FROM)
+        dial.number(to_number)
+    else:
+        vr.say("No destination number provided.")
+    return Response(content=str(vr), media_type="application/xml")
+
+
+@app.get("/dialer", response_class=HTMLResponse)
+async def web_dialer():
+    return """
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <title>Twilio Live Voice Test</title>
+      <script src="https://cdn.jsdelivr.net/npm/@twilio/voice-sdk@2.12.1/dist/twilio.min.js"></script>
+      <style>
+        body { font-family: sans-serif; background: #0b141a; color: white; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
+        .box { background: #1f2c34; padding: 28px; border-radius: 12px; width: 320px; text-align: center; }
+        input { width: 90%; padding: 10px; border-radius: 8px; border: none; margin-bottom: 14px; font-size: 16px; }
+        button { padding: 12px 20px; border: none; border-radius: 8px; font-size: 16px; cursor: pointer; margin: 4px; color: white; }
+        .call { background: #00a884; } .hangup { background: #e53935; }
+        #status { margin-top: 14px; color: #00a884; font-size: 14px; }
+      </style>
+    </head>
+    <body>
+      <div class="box">
+        <h2>Live Voice Call</h2>
+        <input id="phone" value="+971565097373" placeholder="+971..." />
+        <div>
+          <button class="call" onclick="makeCall()">Call</button>
+          <button class="hangup" onclick="hangUp()">Hang Up</button>
+        </div>
+        <div id="status">Ready</div>
+      </div>
+      <script>
+        let device, activeCall;
+        async function initDevice() {
+          if (device) return;
+          document.getElementById('status').innerText = 'Connecting mic...';
+          const res = await fetch('/api/token');
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || 'Token error');
+          device = new Twilio.Device(data.token, { logLevel: 1 });
+          await device.register();
+        }
+        async function makeCall() {
+          try {
+            await initDevice();
+            const to = document.getElementById('phone').value.trim();
+            document.getElementById('status').innerText = 'Calling ' + to + '...';
+            activeCall = await device.connect({ params: { To: to } });
+            activeCall.on('accept', () => document.getElementById('status').innerText = 'Connected - Speak now!');
+            activeCall.on('disconnect', () => document.getElementById('status').innerText = 'Call ended');
+            activeCall.on('error', (e) => document.getElementById('status').innerText = 'Error: ' + e.message);
+          } catch (e) {
+            document.getElementById('status').innerText = 'Error: ' + e.message;
+          }
+        }
+        function hangUp() {
+          if (activeCall) activeCall.disconnect();
+        }
+      </script>
+    </body>
+    </html>
+    """
