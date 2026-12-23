@@ -149,7 +149,7 @@ async def start_outbound_call(payload: StartCallPayload):
     if twilio_client and TWILIO_VOICE_FROM:
         try:
             call = twilio_client.calls.create(
-                twiml="<Response><Say>Hello! This is a test call from your Flutter WhatsApp interface.</Say></Response>",
+                url="https://webhooks.twilio.com/v1/Voice/Template/voice_speech_recognition",
                 to=clean_number,
                 from_=TWILIO_VOICE_FROM,
             )
